@@ -1,10 +1,11 @@
 // The shared message pipeline for every channel (app + Telegram):
-// Jev routes + triages -> embed -> vector search memory -> proactive shopper -> core model with tools -> reply.
+// Jev routes + triages -> embed -> memory search (Elastic hybrid, or Convex vector) -> proactive shopper -> core model with tools -> reply.
 import { v } from "convex/values";
 import { ActionCtx, internalAction, internalMutation, internalQuery, MutationCtx } from "./_generated/server";
 import { internal } from "./_generated/api";
 import { Doc, Id } from "./_generated/dataModel";
 import { ChatMessage, complete, CORE_MODEL } from "./lib/cortex";
+import { elasticOn, indexMessage, MessageDoc, searchMemory } from "./lib/elastic";
 import { embed } from "./lib/jina";
 import { analyzeSymptomsTool, runTool, saveLocationTool, toolDefs } from "./lib/tools";
 import { parseInputs } from "./lib/creao";
@@ -68,19 +69,14 @@ export const respond = internalAction({
         analysisOffered,
       });
 
-      // 3. Embed + vector search for memory. Memory is only for older messages:
+      // 3. Embed + memory search. Memory is only for older messages:
       // anything in the recent chat window, or newer than its oldest message, is skipped.
       let memory: Doc<"messages">[] = [];
       try {
         const vector = await embed(message.text);
         await ctx.runMutation(internal.pipeline.setEmbedding, { messageId, embedding: vector });
-        const hits = await ctx.vectorSearch("messages", "by_embedding", {
-          vector,
-          limit: 8,
-          filter: (q) => q.eq("userId", userId),
-        });
-        const ids = hits.filter((h) => h._id !== messageId && h._score > 0.5).map((h) => h._id);
         const windowStart = history[0]?._creationTime ?? message._creationTime;
+        const ids = await memoryIds(ctx, message, vector, windowStart);
         const inHistory = new Set(history.map((m) => m._id));
         memory = (await ctx.runQuery(internal.pipeline.getMessages, { ids })).filter(
           (m) => !inHistory.has(m._id) && m._creationTime < windowStart,
@@ -140,6 +136,36 @@ export const respond = internalAction({
       urgent,
     });
   },
+});
+
+// Elastic hybrid search (BM25 + kNN on the Jina embedding, Jina rerank) when it's on; also indexes this message.
+// Elastic off or failing: Convex vector search on the same embedding.
+async function memoryIds(ctx: ActionCtx, message: Doc<"messages">, vector: number[], windowStart: number): Promise<Id<"messages">[]> {
+  if (elasticOn()) {
+    void indexMessage(toDoc(message, vector)).catch((e) => console.error("Elastic indexing failed", e));
+    try {
+      const ids = await searchMemory({ userId: message.userId, text: message.text, embedding: vector, before: windowStart, size: 5 });
+      return ids as Id<"messages">[];
+    } catch (e) {
+      console.error("Elastic memory search failed, using Convex vector search", e);
+    }
+  }
+  const hits = await ctx.vectorSearch("messages", "by_embedding", {
+    vector,
+    limit: 8,
+    filter: (q) => q.eq("userId", message.userId),
+  });
+  return hits.filter((h) => h._id !== message._id && h._score > 0.5).map((h) => h._id);
+}
+
+const toDoc = (m: Doc<"messages">, embedding: number[]): MessageDoc => ({
+  messageId: m._id,
+  userId: m.userId,
+  role: m.role,
+  channel: m.channel,
+  text: m.text,
+  createdAt: m._creationTime,
+  embedding,
 });
 
 async function runRoute(opts: Parameters<typeof route>[0]): Promise<Route> {
@@ -309,7 +335,7 @@ export async function saveAssistantReply(
   }
 }
 
-// Store an embedding for assistant replies too, so they show up in memory search.
+// Store an embedding for assistant replies too (and index them in Elastic), so they show up in memory search.
 export const embedReply = internalAction({
   args: { messageId: v.id("messages") },
   handler: async (ctx, { messageId }) => {
@@ -317,6 +343,7 @@ export const embedReply = internalAction({
     if (!message) return;
     const embedding = await embed(message.text);
     await ctx.runMutation(internal.pipeline.setEmbedding, { messageId, embedding });
+    if (elasticOn()) await indexMessage(toDoc(message, embedding));
   },
 });
 

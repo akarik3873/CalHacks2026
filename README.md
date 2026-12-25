@@ -5,7 +5,7 @@ Chat in the app (web + iOS + Android, Expo) or text the Telegram bot. See `plan2
 ## Layout
 - `App.tsx`, `src/` — Expo app: sign-in, chat, settings (voice mode, "Text me on Telegram").
 - `convex/` — backend.
-  - `pipeline.ts` — shared pipeline: Jina embed → vector search memory → Cortex triage → Cortex core model + tools → reply.
+  - `pipeline.ts` — shared pipeline: Jina embed → memory search (Elasticsearch hybrid, Convex vector as fallback) → Cortex triage → Cortex core model + tools → reply.
   - `chat.ts` — app API. `telegram.ts` + `http.ts` — Telegram webhook and account linking. `voice.ts` — Cartesia tokens.
   - `lib/` — Cortex, Jina, Telegram clients and model tools (`web_search`, `read_page`, `bio_research`).
   - `creao.ts` + `lib/creao.ts` — detailed symptom analysis by the CREAO agent (see below).
@@ -32,6 +32,7 @@ Voice recording needs a development build on native (`npx expo run:ios`), not Ex
 | `SNOWFLAKE_PAT` | Snowflake programmatic access token |
 | `CORTEX_SHOPPER_MODEL` / `CORTEX_CORE_MODEL` | optional, default `claude-haiku-4-5` / `openai-gpt-5.4` (core must be a Claude/OpenAI model for tools) |
 | `JINA_API_KEY` | embeddings, search, reader |
+| `ELASTICSEARCH_URL`, `ELASTICSEARCH_API_KEY` | Elasticsearch Serverless for chat memory (unset = Convex vector search only) |
 | `CARTESIA_API_KEY` | voice; optional `CARTESIA_VOICE_ID` |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_BOT_USERNAME`, `TELEGRAM_WEBHOOK_SECRET` | bot |
 | `JWT_PRIVATE_KEY`, `JWKS`, `SITE_URL` | Convex Auth (`npx @convex-dev/auth` sets these) |
@@ -40,6 +41,11 @@ Voice recording needs a development build on native (`npx expo run:ios`), not Ex
 | `CREAO_APP_ID` | optional, defaults to the Symptom & Biosensor Health Analyzer (`4a2f70bf-4da0-422d-a0e2-9c9bc003fd9c`) |
 | `JEV_API_KEY` | TypeSafe Jev key; routes each message (optional `JEV_MODEL`, default `jev-latest`) |
 | `CORTEX_SHOPPER_MODEL` | optional; the Snowflake model that reads shopping requests (default: the triage model) |
+
+## Memory (Elasticsearch)
+Every message (user and assistant) is indexed in the `health-messages` index (`convex/lib/elastic.ts`) with the Jina embedding already made for it in Convex. Memory search is hybrid: BM25 on the text + kNN on that embedding, fused with RRF, then reranked by Elastic's hosted Jina reranker (`.jina-reranker-v3`); only the user's own messages older than the recent chat window are searched, and hits under a rerank score of 1.0 are dropped. If Elastic is unset or fails, the pipeline uses Convex vector search on the same embedding.
+
+Set up once (safe to re-run): `npx convex run elastic:setup`, then copy existing messages over with `npx convex run elastic:backfill`.
 
 ## Routing (Jev)
 Before the model runs, `convex/lib/jev.ts` asks Jev yes/no questions about the message (plus the assistant's previous message):

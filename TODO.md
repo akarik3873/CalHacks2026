@@ -9,7 +9,7 @@ _Last updated: 2026-10-25_
   - The old local backend (`.convex/local/`) is stopped and no longer used.
 - **Keys set on the cloud deployment** (Convex env, not in files): Snowflake PAT + account URL, Jina, Cartesia, Elasticsearch, Telegram webhook secret + bot token + username, Convex Auth keys.
 - **Verified on cloud:** sign-up, sending a message, Jina embeddings stored, webhook rejects requests without the secret.
-- **Working + tested:** Jina (embeddings, search, reader), Cartesia (voice tokens), Elasticsearch (connects; not used yet).
+- **Working + tested:** Jina (embeddings, search, reader), Cartesia (voice tokens), Elasticsearch (chat memory: hybrid search + Jina rerank, 2026-10-25).
 - **Snowflake Cortex:** unblocked (2026-10-24), `openai-gpt-5.4` answers.
 - **Tests:** `npm test` (99 backend tests; outside APIs are faked).
 
@@ -36,8 +36,7 @@ _Last updated: 2026-10-25_
 
 ## Later
 - Google sign-in.
-- Decide on the `elastic` branch (separate Signal agent + its own Expo app; not merged).
-- Elasticsearch for memory (keyword + vector search; Elastic/Jina prize).
+- `elastic` branch: memory search is ported; still not ported: its Agent Builder "Signal" agent, ES|QL trend tools and the Maya demo seed.
 - From `plan2.md`: Creao / Fetch agents, Apify, shopping, GoDaddy domain, deploying.
 - Rotate the keys that were pasted in chat.
 - Raw error text in the app: server errors are shown word for word (e.g. the Telegram button before the bot exists). Fix: user-facing errors from the server + a friendly fallback in the app.
@@ -45,7 +44,7 @@ _Last updated: 2026-10-25_
 ## Done
 - Web app live at https://merry-capybara-181.convex.site (Convex static hosting; `npm run deploy:web`).
 - Expo app (web + iOS + Android): sign-in, chat, settings (voice mode, location, Telegram link).
-- Pipeline: Jina embeddings + vector memory (skips the recent chat window), Cortex triage + core model with tools (`web_search`, `read_page`, `bio_research`, `save_location`).
+- Pipeline: Jina embeddings + Elasticsearch hybrid memory with Jina rerank, Convex vector search as fallback (skips the recent chat window), Cortex triage + core model with tools (`web_search`, `read_page`, `bio_research`, `save_location`).
 - Telegram: webhook (fails closed without the secret), auto accounts, Yes/No link confirmation, formatting, typing indicator, location pins.
 - 100 messages per user per rolling 24h (app + Telegram combined).
 - Jev routing (`convex/lib/jev.ts`): proactive shopping with approval, analyzer only after the user's OK.

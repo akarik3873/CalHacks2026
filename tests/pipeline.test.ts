@@ -1,10 +1,13 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { api } from "../convex/_generated/api";
+import { Id } from "../convex/_generated/dataModel";
 import { DAILY_LIMIT } from "../convex/pipeline";
 import {
   cortexCalls,
   createAppUser,
   drain,
+  elasticCalls,
+  ES_URL,
   fakeEmbedding,
   messagesOf,
   mockApis,
@@ -147,6 +150,66 @@ describe("memory (vector search)", () => {
     const msgs = await messagesOf(t, userId);
     expect(msgs[1].text).toBe("Rest and drink water.");
     expect(msgs[0].embedding).toBeUndefined();
+  });
+});
+
+describe("memory (Elasticsearch)", () => {
+  // An old message, pushed out of the recent window by 12 newer fillers; returns its id.
+  async function oldMessage(t: ReturnType<typeof setup>, userId: Id<"users">, text: string) {
+    const id = await t.run((ctx) => ctx.db.insert("messages", { userId, role: "user", channel: "app", text, embedding: fakeEmbedding(text) }));
+    vi.advanceTimersByTime(60_000);
+    await t.run(async (ctx) => {
+      for (let i = 0; i < 12; i++) await ctx.db.insert("messages", { userId, role: "assistant", channel: "app", text: `filler ${i}`, embedding: fakeEmbedding(`filler ${i}`) });
+    });
+    return id;
+  }
+
+  test("on: the message is indexed with its embedding, hybrid search picks memory, low rerank scores are dropped", async () => {
+    vi.stubEnv("ELASTICSEARCH_URL", ES_URL);
+    vi.stubEnv("ELASTICSEARCH_API_KEY", "es_test");
+    const t = setup();
+    const { userId, as } = await createAppUser(t);
+    const penicillin = await oldMessage(t, userId, "I am allergic to penicillin");
+    const unrelated = await oldMessage(t, userId, "I like hiking");
+    const { calls } = mockApis({ elasticHits: [[penicillin, 1.2], [unrelated, 0.97]] });
+    await as.mutation(api.chat.send, { text: "Can I take amoxicillin?" });
+    await drain(t);
+
+    const system = cortexCalls(calls)[0].body.messages[0].content as string;
+    expect(system).toContain("Relevant past messages:\n- [user] I am allergic to penicillin");
+    expect(system).not.toContain("hiking");
+
+    const es = elasticCalls(calls);
+    const indexed = es.filter((c) => c.init?.method === "PUT");
+    expect(indexed.map((c) => c.body.text)).toEqual(["Can I take amoxicillin?", "Rest and drink water."]);
+    expect(indexed[0].body.embedding).toEqual(fakeEmbedding("Can I take amoxicillin?"));
+    expect((indexed[0].init?.headers as Record<string, string>).Authorization).toBe("ApiKey es_test");
+    const search = es.find((c) => c.url.endsWith("/health-messages/_search"))!;
+    const { retriever: { rrf }, inference_id } = search.body.retriever.text_similarity_reranker;
+    expect(inference_id).toBe(".jina-reranker-v3");
+    expect(rrf.retrievers[1].knn.query_vector).toEqual(fakeEmbedding("Can I take amoxicillin?"));
+    expect(rrf.retrievers[1].knn.filter[0]).toEqual({ term: { user_id: userId } });
+  });
+
+  test("Elastic down: Convex vector search still finds the memory", async () => {
+    vi.stubEnv("ELASTICSEARCH_URL", ES_URL);
+    vi.stubEnv("ELASTICSEARCH_API_KEY", "es_test");
+    const t = setup();
+    const { userId, as } = await createAppUser(t);
+    await oldMessage(t, userId, "I am allergic to penicillin");
+    const { calls } = mockApis({ elasticHits: new Error("down") });
+    await as.mutation(api.chat.send, { text: "Am I allergic to penicillin antibiotics?" });
+    await drain(t);
+    expect(cortexCalls(calls)[0].body.messages[0].content).toContain("- [user] I am allergic to penicillin");
+  });
+
+  test("off without ELASTICSEARCH_URL: no Elastic calls", async () => {
+    const t = setup();
+    const { calls } = mockApis();
+    const { as } = await createAppUser(t);
+    await as.mutation(api.chat.send, { text: "hello" });
+    await drain(t);
+    expect(elasticCalls(calls)).toHaveLength(0);
   });
 });
 

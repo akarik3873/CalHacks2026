@@ -1,6 +1,6 @@
 /// <reference types="vite/client" />
 // Test helpers: a convex-test instance plus a fake for every outside API (Cortex, Jina, Telegram, Cartesia,
-// CREAO, Jev, Open-Meteo).
+// CREAO, Jev, Open-Meteo, Elasticsearch).
 import { convexTest } from "convex-test";
 import { vi } from "vitest";
 import schema from "../convex/schema";
@@ -50,6 +50,8 @@ export function storeListing(site: string, q: string) {
     : { title: q, url: `https://www.walmart.com/ip/Some-Product/${fakeWalmartId(q)}` };
 }
 
+export const ES_URL = "https://es.test";
+
 export function mockApis(opts: {
   core?: CortexReply[];
   jinaEmbedFail?: boolean;
@@ -62,6 +64,9 @@ export function mockApis(opts: {
   shopperModel?: string | Error | ((text: string) => string | undefined);
   // Store product search results for (site, query); default storeListing. An Error = Jina search down for stores.
   shopSearch?: Error | ((site: string, q: string) => { title: string; url: string }[]);
+  // Elasticsearch at ES_URL (only called when ELASTICSEARCH_URL is set): memory search hits as [message id, rerank score],
+  // or an Error for a 500. Indexing always succeeds.
+  elasticHits?: [string, number][] | Error;
 } = {}) {
   const calls: Call[] = [];
   const core = [...(opts.core ?? [{ content: "Rest and drink water." }])];
@@ -127,6 +132,14 @@ export function mockApis(opts: {
       );
       return Response.json({ model: "jev-1.14.0", answers });
     }
+    if (url.startsWith(ES_URL)) {
+      if (url.endsWith("/_search")) {
+        if (opts.elasticHits instanceof Error) return new Response("es down", { status: 500 });
+        const hits = (opts.elasticHits ?? []).map(([id, score]) => ({ _score: score, _source: { message_id: id } }));
+        return Response.json({ hits: { hits } });
+      }
+      return Response.json({ result: "created" });
+    }
     if (url.startsWith("https://geocoding-api.open-meteo.com/")) {
       if (opts.aqi === null) return Response.json({});
       return Response.json({ results: [{ name: "San Francisco", admin1: "California", latitude: 37.77, longitude: -122.42 }] });
@@ -165,6 +178,7 @@ export const creaoPolls = (calls: Call[]) => calls.filter((c) => c.url.includes(
 export const telegramSends = (calls: Call[]) => calls.filter((c) => c.url.includes("api.telegram.org") && c.url.endsWith("/sendMessage"));
 export const storeSearches = (calls: Call[]) =>
   calls.filter((c) => c.url.startsWith("https://s.jina.ai/") && /amazon|walmart/.test((c.init?.headers as Record<string, string>)?.["X-Site"] ?? ""));
+export const elasticCalls = (calls: Call[]) => calls.filter((c) => c.url.startsWith(ES_URL));
 export const jevCalls = (calls: Call[]) => calls.filter((c) => c.url.includes("api.typesafe.ai"));
 // Snowflake calls that read a shopping request (their system prompt lists the kits).
 export const shopperModelCalls = (calls: Call[]) =>
